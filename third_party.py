@@ -24,7 +24,7 @@ while queue:
     index.append(f"- {name} {package.version} — https://pypi.org/project/{name}/{package.version}/")
     for entry in package.files or ():
         origin = package.locate_file(entry)
-        is_notice = any(part.lower() == "licenses" for part in entry.parts) or entry.name.lower().startswith(("license", "copying", "notice", "copyright"))
+        is_notice = entry.parts[0].endswith(".dist-info") and ("licenses" in entry.parts or entry.name.lower().startswith(("license", "copying", "notice", "copyright")))
         if is_notice and origin.is_file():
             target = root / name / (Path(*entry.parts[1:]) if len(entry.parts) > 1 else entry.name)
             target.parent.mkdir(parents=True, exist_ok=True)
