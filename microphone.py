@@ -38,7 +38,7 @@ class MicrophoneWindow:
         self.level = tk.StringVar(value="— dBFS")
 
         page = ttk.Frame(parent, padding=(18, 19, 18, 17))
-        page.place(x=0, y=0)
+        page.place(x=0, y=0, width=min(parent.winfo_width(), 1030))
         parent.bind("<Configure>", lambda event: page.place_configure(width=min(event.width, 1030)))
         ttk.Label(page, text="Микрофон", style="Title.TLabel").pack(anchor="w", pady=(0, 13))
 
@@ -108,7 +108,6 @@ class MicrophoneWindow:
             names.append(f"{active[0]} · недоступен")
         self.selector.configure(values=names)
         self.selector.current(self.devices.index(active))
-        self.on_selection()
 
     def on_selection(self, _event=None):
         index = self.selector.current()

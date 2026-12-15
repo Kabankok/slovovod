@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and "--prewarm" not in sys.argv:
+    # Older tray instances still launch the Python entry point for every click.
+    from desktop import signal_window
+    if signal_window("--settings" if "--settings" in sys.argv else
+                     "--microphone" if "--microphone" in sys.argv else "--history"):
+        sys.exit(0)
+
+import ctypes
 import json
 import os
+import queue
 import sqlite3
 import subprocess
-import sys
 import threading
 from datetime import datetime
+from ctypes import wintypes
 from pathlib import Path
 
 import tkinter as tk
@@ -16,10 +27,11 @@ from tkinter import messagebox, ttk
 
 from appearance import MUTED, RED, TEXT_AREA, Workspace, apply_theme, tint_title_bar
 from desktop import (
-    APP_NAME, CONFIG_PATH, ICON_PATH, RECOVERY_DIR, engine_command, start_engine, pending_recordings, read_history,
-    read_rules, save_rules, set_window_identity,
+    APP_ID, APP_NAME, CONFIG_PATH, ICON_PATH, RECOVERY_DIR, engine_command, start_engine, history_db, pending_recordings, read_history,
+    read_rules, save_rules, set_window_identity, engine_running,
 )
-from microphone import MicrophoneWindow
+from native_history import NativeList, NativeText
+from updates import UpdatePanel
 
 
 MODELS = ["large-v3-turbo", "large-v3", "medium", "small", "base"]
@@ -331,12 +343,41 @@ class SettingsWindow:
         threading.Thread(target=self.refresh_status, daemon=True).start()
 
 
+def history_worker(requests, results):
+    """Keep Tk off SQLite, including while another process has the DB locked."""
+    last = None
+    while True:
+        try:
+            query = requests.get()
+            if query is None:
+                return
+            with history_db() as db:
+                while True:
+                    version = db.execute("PRAGMA data_version").fetchone()[0]
+                    key = (version, query)
+                    rows = read_history(query, db=db) if key != last else None
+                    last = key
+                    results.put((query, rows, False))
+                    query = requests.get()
+                    if query is None:
+                        return
+        except (OSError, sqlite3.Error):
+            last = None
+            results.put((query, None, True))
+
+
 class HistoryWindow:
     def __init__(self, parent):
         self.parent = parent
         self.rows = []
+        self.requests = queue.SimpleQueue()
+        self.results = queue.SimpleQueue()
+        self.busy = False
+        self.timer = None
+        self.displayed = None
+        self.failed = False
         self.query = tk.StringVar()
-        self.feedback = tk.StringVar()
+        self.feedback = tk.StringVar(value="Открываю историю…")
         self.details = tk.StringVar(value="Расшифровка")
         self.show_original = tk.BooleanVar()
         self.current_text = ""
@@ -348,18 +389,15 @@ class HistoryWindow:
 
         panes = ttk.Panedwindow(frame, orient="horizontal")
         panes.pack(fill="both", expand=True)
-        list_colors = {key: value for key, value in TEXT_AREA.items() if key != "insertbackground"}
         list_panel = ttk.Frame(panes, style="Rounded.TFrame", padding=12)
         panes.add(list_panel, weight=1)
         ttk.Label(list_panel, text="Записи", style="Card.TLabel").pack(anchor="w", pady=(0, 8))
-        self.list = tk.Listbox(list_panel, width=32, exportselection=False, font=("Segoe UI", 10),
-                               **list_colors)
+        self.list = NativeList(list_panel, self.show_current)
         self.list.pack(fill="both", expand=True)
         detail = ttk.Frame(panes, style="Rounded.TFrame", padding=13)
         panes.add(detail, weight=2)
-        ttk.Label(detail, textvariable=self.details, style="Card.TLabel").pack(anchor="w", pady=(0, 8))
-        self.content = tk.Text(detail, wrap="word", width=22, height=8, padx=12, pady=10, state="disabled",
-                               font=("Segoe UI", 11), **TEXT_AREA)
+        ttk.Label(detail, textvariable=self.details, width=22, style="Card.TLabel").pack(anchor="w", pady=(0, 8))
+        self.content = NativeText(detail)
         actions = ttk.Frame(detail, style="Card.TFrame")
         actions.pack(side="bottom", fill="x", pady=(8, 0))
         self.copy = ttk.Button(actions, text="Копировать", command=self.copy_text, style="Card.Accent.TButton")
@@ -369,59 +407,108 @@ class HistoryWindow:
         self.original.pack(side="left", padx=12)
         self.content.pack(fill="both", expand=True)
         ttk.Label(frame, textvariable=self.feedback, style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
-        self.list.bind("<<ListboxSelect>>", self.show_current)
-        self.query.trace_add("write", lambda *_: self.refresh())
-        self.refresh_periodically()
-
-    def refresh_periodically(self):
+        self.copy.state(["disabled"])
+        self.original.state(["disabled"])
+        self.query.trace_add("write", lambda *_: self.schedule(180))
+        self.parent.bind("<Map>", lambda _: self.schedule(0), add="+")
+        self.parent.bind("<Unmap>", lambda _: self.cancel_timer(), add="+")
+        self.parent.bind("<Destroy>", lambda _: self.requests.put(None), add="+")
+        threading.Thread(target=history_worker, args=(self.requests, self.results), daemon=True).start()
         self.refresh()
-        self.parent.after(1800, self.refresh_periodically)
+
+    def latest(self):
+        if self.query.get():
+            self.query.set("")
+        self.show_original.set(False)
+        self.content.clear_selection()
+        if self.rows:
+            if self.list.curselection() != (0,):
+                self.list.select(0)
+            if not self.list.at_top():
+                self.list.top()
+            self.show_current()
+        self.schedule(0)
+
+    def cancel_timer(self):
+        if self.timer is not None:
+            self.parent.after_cancel(self.timer)
+            self.timer = None
+
+    def schedule(self, delay):
+        self.cancel_timer()
+        self.timer = self.parent.after(delay, self.refresh)
 
     def refresh(self):
+        self.timer = None
+        if self.busy:
+            return
+        self.busy = True
+        self.requests.put(self.query.get())
+        self.parent.after(16, self.receive)
+
+    def receive(self):
         try:
-            rows = read_history(self.query.get())
-        except (OSError, sqlite3.Error):
+            query, rows, failed = self.results.get_nowait()
+        except queue.Empty:
+            self.parent.after(25, self.receive)
+            return
+        self.busy = False
+        if query != self.query.get():
+            if self.timer is None:
+                self.schedule(0)
+            return
+        if self.parent.winfo_ismapped():
+            self.schedule(1200)
+        if failed:
             self.feedback.set("Не удалось открыть историю. Повторю автоматически.")
-            self.copy.state(["disabled"])
+            self.failed = True
             return
-        if rows == self.rows:
-            if not rows:
-                self.show_current()
+        if rows is None:
             return
+        if rows == self.rows and self.displayed is not None and not self.failed:
+            return
+        self.failed = False
         selection = self.list.curselection()
         previous = self.rows[selection[0]][0] if selection else None
+        follow_latest = (selection == (0,) and not query.strip() and
+                         self.list.at_top() and not self.content.has_selection())
         self.rows = rows
-        self.list.delete(0, "end")
         index = 0
+        labels = []
         for offset, (entry_id, created, text, _) in enumerate(rows):
             timestamp = created[:16].replace("T", " ")
             summary = " ".join(text.split())
-            self.list.insert("end", f"  {timestamp}   {summary[:33]}")
-            if entry_id == previous:
+            labels.append(f"  {timestamp}   {summary[:33]}")
+            if entry_id == previous and not follow_latest:
                 index = offset
-        if rows:
-            self.list.selection_set(index)
-            self.list.see(index)
+        self.list.set_rows(labels, index)
         self.show_current()
 
     def show_current(self, _event=None):
         selection = self.list.curselection()
         row = self.rows[selection[0]] if selection else None
-        self.details.set(row[1][:16].replace("T", " ") if row else "Расшифровка")
+        title = row[1][:16].replace("T", " ") if row else "Расшифровка"
+        if self.details.get() != title:
+            self.details.set(title)
         original = row[3] if row else None
-        self.original.state(["!disabled"] if original else ["disabled"])
-        self.current_text = (original if self.show_original.get() and original else row[2]) if row else ""
-        self.content.configure(state="normal")
-        self.content.delete("1.0", "end")
-        self.content.insert("1.0", self.current_text)
-        self.content.configure(state="disabled")
-        self.copy.state(["!disabled"] if self.current_text else ["disabled"])
+        if self.original.instate(["disabled"]) == bool(original):
+            self.original.state(["!disabled"] if original else ["disabled"])
+        text = (original if self.show_original.get() and original else row[2]) if row else ""
+        key = (row[0] if row else None, text)
+        if self.displayed != key:
+            self.displayed = key
+            self.current_text = text
+            self.content.set_text(text)
+        if self.copy.instate(["disabled"]) == bool(text):
+            self.copy.state(["!disabled"] if text else ["disabled"])
         if self.rows:
-            self.feedback.set("Последние 200 совпадений · хранится на этом компьютере")
+            message = "Последние 200 совпадений · хранится на этом компьютере"
         elif self.query.get().strip():
-            self.feedback.set("По этому запросу ничего не найдено.")
+            message = "По этому запросу ничего не найдено."
         else:
-            self.feedback.set("Здесь появится текст первой распознанной диктовки.")
+            message = "Здесь появится текст первой распознанной диктовки."
+        if self.feedback.get() != message:
+            self.feedback.set(message)
 
     def copy_text(self):
         if self.current_text:
@@ -488,7 +575,14 @@ class RecoveryWindow:
         self.list = tk.Listbox(frame, exportselection=False, font=("Segoe UI", 11), **list_colors)
         self.list.pack(fill="both", expand=True)
         self.list.bind("<<ListboxSelect>>", lambda _: self.update_button())
-        self.refresh()
+        self.parent.bind("<Map>", lambda _: self.refresh(), add="+")
+        self.parent.bind("<Unmap>", self.hide, add="+")
+        self.timer = None
+
+    def hide(self, _event=None):
+        if self.timer is not None:
+            self.parent.after_cancel(self.timer)
+            self.timer = None
 
     def refresh(self):
         try:
@@ -509,7 +603,7 @@ class RecoveryWindow:
             if paths and self.status.get() == "Записей для восстановления пока нет.":
                 self.status.set("")
         self.update_button()
-        self.parent.after(1800, self.refresh)
+        self.timer = self.parent.after(1800, self.refresh)
 
     def update_button(self):
         state = "!disabled" if self.list.curselection() and not self.running else "disabled"
@@ -554,10 +648,93 @@ class RecoveryWindow:
         self.update_button()
 
 
+def build_microphone(parent, cfg):
+    # PortAudio enumerates devices at import time. Don't block the Tk loop.
+    loading = ttk.Label(parent, text="Загружаю устройства…", style="Muted.TLabel")
+    loading.pack(anchor="nw", padx=18, pady=18)
+    result = queue.SimpleQueue()
+
+    def load():
+        try:
+            from microphone import MicrophoneWindow
+        except Exception as exc:
+            result.put(str(exc))
+        else:
+            result.put(MicrophoneWindow)
+
+    def complete():
+        try:
+            window = result.get_nowait()
+        except queue.Empty:
+            parent.after(40, complete)
+            return
+        if isinstance(window, str):
+            loading.configure(text=f"Не удалось загрузить устройства. {window}", wraplength=560)
+            return
+        loading.destroy()
+        parent.controller = window(parent, cfg.get("sample_rate", 16000), cfg.get("channels", 1))
+
+    threading.Thread(target=load, daemon=True).start()
+    parent.after(40, complete)
+
+
+class WindowRequests:
+    """A second shortcut or tray launch signals the existing UI in this session."""
+    def __init__(self):
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        self.kernel.CreateEventW.restype = wintypes.HANDLE
+        self.kernel.SetEvent.argtypes = [wintypes.HANDLE]
+        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.handles = {}
+
+    def connect(self, section):
+        # Create the shared history event last so all targets exist when a
+        # second process sees the window as available.
+        for key in ("settings", "microphone", "refresh", "shutdown", "history"):
+            name = f"Local\\{APP_ID}.UI.{key}"
+            handle = self.kernel.CreateEventW(None, False, False, name)
+            existed = ctypes.get_last_error() == 183
+            if not handle:
+                self.close()
+                return False
+            self.handles[key] = handle
+            if key == "history":
+                existing = existed
+        if existing and (section == "prewarm" or self.kernel.SetEvent(self.handles[section])):
+            self.close()
+            return True
+        return False
+
+    def close(self):
+        for handle in self.handles.values():
+            self.kernel.CloseHandle(handle)
+        self.handles.clear()
+
+    def listen(self, root, activate):
+        for key, handle in self.handles.items():
+            if self.kernel.WaitForSingleObject(handle, 0) == 0:
+                activate(key)
+                if key == "shutdown":
+                    break
+        if self.handles:
+            root.after(32, self.listen, root, activate)
+
+
 def main() -> int:
+    section = "microphone" if "--microphone" in sys.argv else "settings" if "--settings" in sys.argv else "history"
+    prewarm = "--prewarm" in sys.argv
+    requests = WindowRequests()
+    if requests.connect("prewarm" if prewarm else section):
+        return 0
+    if prewarm and (not requests.handles or not engine_running()):
+        requests.close()
+        return 0
     set_window_identity()
     cfg = load_config()
     root = tk.Tk()
+    root.withdraw()
     root.iconbitmap(default=str(ICON_PATH))
     try:
         root.call("tk", "scaling", 1.3)
@@ -568,20 +745,101 @@ def main() -> int:
     root.minsize(890, 640)
     apply_theme(root)
     workspace = Workspace(root)
-    history = workspace.add("history", "История", "▤")
-    microphone = workspace.add("microphone", "Микрофон", "◉")
-    settings = workspace.add("settings", "Настройки", "⚙")
-    replacements = workspace.add("replacements", "Замены", "⇄")
-    recovery = workspace.add("recovery", "Восстановление", "↺")
-    HistoryWindow(history)
-    MicrophoneWindow(microphone, cfg.get("sample_rate", 16000), cfg.get("channels", 1))
-    SettingsWindow(settings, cfg)
-    build_replacements_tab(replacements)
-    RecoveryWindow(recovery)
-    section = "microphone" if "--microphone" in sys.argv else "settings" if "--settings" in sys.argv else "history"
+    history = None
+
+    def build_history(page):
+        nonlocal history
+        history = HistoryWindow(page)
+
+    workspace.add("history", "История", "▤", build_history)
+    workspace.add("microphone", "Микрофон", "◉", lambda page: build_microphone(page, cfg))
+    def build_settings(page):
+        page.controller = SettingsWindow(page, cfg)
+
+    def build_recovery(page):
+        page.controller = RecoveryWindow(page)
+
+    workspace.add("settings", "Настройки", "⚙", build_settings)
+    workspace.add("replacements", "Замены", "⇄", build_replacements_tab)
+    workspace.add("recovery", "Восстановление", "↺", build_recovery)
+    updates = UpdatePanel(workspace.rail)
+
+    def can_restart():
+        for key, prop in (("settings", "capturing"), ("recovery", "running"), ("microphone", "stream")):
+            if getattr(getattr(workspace.pages[key], "controller", None), prop, None):
+                return False
+        # During staging only the history remains interactive.
+        workspace.show("history")
+        for key, button in workspace.buttons.items():
+            if key != "history":
+                button.state(["disabled"])
+        return True
+
+    if updates:
+        updates.can_restart = can_restart
+        updates.restore_controls = lambda: [b.state(["!disabled"]) for b in workspace.buttons.values()]
+        if "--updated" in sys.argv or "--update-rollback" in sys.argv:
+            from update_runtime import confirm_start
+            confirm_start(root, updates)
+
+    def close_window():
+        if updates and updates.installing:
+            return
+        if updates and updates.downloading and not messagebox.askyesno(
+                "Слововод", "Обновление ещё скачивается. Прервать загрузку и закрыть окно?", parent=root):
+            return
+        if updates and updates.downloading:
+            root.destroy()
+            return
+        # Don't retain microphone resources, device checks or draft settings.
+        if (workspace.current == "history" and len(workspace.builders) == 4
+                and requests.handles and engine_running()):
+            root.withdraw()
+            history.latest()
+        else:
+            root.destroy()
+
+    def check_engine(misses=0):
+        if root.state() != "withdrawn" or engine_running():
+            misses = 0
+        elif misses >= 2:
+            root.destroy()
+            return
+        else:
+            misses += 1
+        root.after(2000, check_engine, misses)
+
+    def activate(key):
+        if updates and updates.installing:
+            return
+        if key == "shutdown":
+            if root.state() == "withdrawn":
+                requests.close()
+                root.destroy()
+            return
+        if key == "refresh":
+            if history and workspace.current == "history":
+                history.schedule(0)
+            return
+        workspace.show(key)
+        if key == "history":
+            history.latest()
+        if root.state() in ("iconic", "withdrawn"):
+            root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    root.protocol("WM_DELETE_WINDOW", close_window)
     workspace.show(section)
     tint_title_bar(root)
-    root.mainloop()
+    requests.listen(root, activate)
+    root.after(2000, check_engine)
+    if not prewarm:
+        root.after(0, root.deiconify)
+    try:
+        root.mainloop()
+    finally:
+        requests.close()
     return 0
 
 

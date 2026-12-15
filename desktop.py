@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ RECOVERY_DIR = HISTORY_PATH.parent / "recoverable"
 ICON_PATH = Path(__file__).with_name("slovovod.ico")
 APP_ID = "VibeSellerClub.Slovovod"
 APP_NAME = "Слововод"
+ENGINE_MUTEX = "Slovovod_Public_SingleInstance"
 
 
 def set_window_identity():
@@ -191,7 +192,9 @@ def save_dictation(text, original=None, recording_id=None):
         original = text if original is None else original
         if original != final_text:
             db.execute("INSERT INTO originals VALUES (?, ?)", (inserted.lastrowid, original))
-        return final_text
+    # Notify only after commit. A hidden reader can refresh without taking focus.
+    signal_window("--refresh")
+    return final_text
 
 
 @contextmanager
@@ -302,16 +305,16 @@ def recover_on_cpu(recording_id, cfg, normalize_case):
         return 2
 
 
-def read_history(query=""):
-    with history_db() as db:
-        db.create_function("fold", 1, str.casefold, deterministic=True)
-        return db.execute(
-            "SELECT d.id, d.created, d.text, o.text FROM dictations d "
-            "LEFT JOIN originals o ON o.dictation_id = d.id "
-            "WHERE instr(fold(d.text), ?) > 0 OR instr(fold(coalesce(o.text, '')), ?) > 0 "
-            "ORDER BY id DESC LIMIT 200",
-            (query.strip().casefold(), query.strip().casefold()),
-        ).fetchall()
+def read_history(query="", *, db=None):
+    needle = query.strip().casefold()
+    with (history_db() if db is None else nullcontext(db)) as db:
+        sql = ("SELECT d.id, d.created, d.text, o.text FROM dictations d "
+               "LEFT JOIN originals o ON o.dictation_id = d.id ")
+        if needle:
+            db.create_function("fold", 1, str.casefold, deterministic=True)
+            sql += "WHERE instr(fold(d.text), ?) > 0 OR instr(fold(coalesce(o.text, '')), ?) > 0 "
+        return db.execute(sql + "ORDER BY d.id DESC LIMIT 200",
+                          (needle, needle) if needle else ()).fetchall()
 
 
 class GuiThreadInfo(ctypes.Structure):
@@ -333,6 +336,38 @@ def focused_window():
     return None
 
 
+def engine_running():
+    """Test existence without retaining a reference across engine restarts."""
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenMutexW(0x00100000, False, ENGINE_MUTEX)  # SYNCHRONIZE
+    if not handle:
+        return False
+    kernel.CloseHandle(handle)
+    return True
+
+
+def signal_window(section):
+    """Signal the existing UI only. Never create an event or open a window."""
+    if section not in ("--history", "--settings", "--microphone", "--refresh", "--shutdown"):
+        return False
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenEventW.restype = wintypes.HANDLE
+    kernel.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    name = f"Local\\{APP_ID}.UI.{section[2:]}"
+    handle = kernel.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        return bool(kernel.SetEvent(handle))
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def app_command(*arguments):
     if getattr(sys, "frozen", False):
         return [sys.executable, *arguments]
@@ -348,8 +383,16 @@ def start_engine():
     return subprocess.Popen(engine_command(), creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def ensure_engine():
+    # The engine owns this mutex. Avoid loading the speech runtime again
+    # every time the tray opens the UI. Explicit restarts still use start_engine.
+    if not engine_running():
+        start_engine()
+
+
 def open_window(section):
-    subprocess.Popen(app_command(section), creationflags=subprocess.CREATE_NO_WINDOW)
+    if not signal_window(section):
+        subprocess.Popen(app_command(section), creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def tray_entries(icon_type, on_exit, copy_text, clipboard_text):

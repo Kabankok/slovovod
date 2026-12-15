@@ -12,6 +12,15 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 
 def main():
+    import update_runtime as updater
+    if "--update-probe" in sys.argv:
+        if not updater.work_from_args():
+            return 2
+        try:
+            updater.probe()
+        except Exception:
+            return 1
+        return 0
     if "--smoke-report" in sys.argv:
         report = Path(sys.argv[sys.argv.index("--smoke-report") + 1])
         try:
@@ -40,8 +49,14 @@ def main():
         from examples.voice_dictation import main as engine
         return engine()
 
+    if updater.event_exists(updater.ACTIVE) and not updater.work_from_args():
+        return 0
+    if "--prewarm" not in sys.argv:
+        desktop.ensure_engine()
+        section = "--settings" if "--settings" in sys.argv else "--microphone" if "--microphone" in sys.argv else "--history"
+        if desktop.signal_window(section):
+            return 0
     from settings import main as open_settings
-    desktop.start_engine()
     return open_settings()
 
 

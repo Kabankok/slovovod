@@ -480,7 +480,7 @@ def restore_clipboard(saved: Optional[str]) -> None:
     )
 
 
-def restore_clipboard_deferred(saved: Optional[str], delay_sec: float = 1.0) -> None:
+def restore_clipboard_deferred(saved: Optional[str], delay_sec: float = 1.0) -> Optional[threading.Thread]:
     """Восстановить буфер с задержкой в отдельном потоке.
 
     SendInput возвращается синхронно, но таргет-приложение обрабатывает
@@ -499,7 +499,9 @@ def restore_clipboard_deferred(saved: Optional[str], delay_sec: float = 1.0) -> 
         time.sleep(delay_sec)
         restore_clipboard(saved)
 
-    threading.Thread(target=_do, daemon=True).start()
+    worker = threading.Thread(target=_do, daemon=True)
+    worker.start()
+    return worker
 
 
 def _windows_paste() -> None:
@@ -893,6 +895,8 @@ def main_loop(cfg: dict, cfg_path: Path):
 
     state = State()
     state_lock = threading.Lock()
+    from engine_update import UpdateGuard
+    update_guard = UpdateGuard(state, state_lock)
     recorder = AudioRecorder(cfg["sample_rate"], cfg["channels"])
 
     # macOS low-CPU mode: pystray в фоне и Tk у нас вызывают серьёзный
@@ -912,17 +916,24 @@ def main_loop(cfg: dict, cfg_path: Path):
     def _on_select_model(new_model: str):
         if new_model == cfg.get("model"):
             return
+        if not update_guard.reserve():
+            return
         try:
             cur = load_config(cfg_path)
             cur["model"] = new_model
             write_config(cfg_path, cur)
         except Exception as e:
+            update_guard.finish()
             logging.error(f"failed to write new model to config: {e}")
             return
         print(f"🔁 Переключаю модель → {new_model}, перезапуск...")
         # restart_self спавнит новую копию через VBS launcher и os._exit'ит текущую.
         # Новая копия дождётся освобождения mutex (retry в acquire_single_instance_lock).
-        restart_self()
+        try:
+            restart_self()
+        except Exception:
+            update_guard.finish()
+            raise
 
     tray = TrayIcon()
 
@@ -932,6 +943,7 @@ def main_loop(cfg: dict, cfg_path: Path):
                 tray.icon.notify("Дождись завершения текущей диктовки.")
                 return
             state.is_transcribing = True  # prevent a new hotkey capture during exit
+        whisper_desktop.signal_window("--shutdown")
         tray.icon.stop()
 
         def finish_exit():
@@ -947,6 +959,11 @@ def main_loop(cfg: dict, cfg_path: Path):
             on_select_model=_on_select_model,
             on_exit=exit_from_tray,
         )
+        if tray._ready:
+            try:
+                whisper_desktop.open_window("--prewarm")
+            except OSError:
+                logging.warning("Could not preload the dictation window", exc_info=True)
 
     # Прогрев модели в фоне: первый hotkey-press не должен ждать
     # компиляцию OpenVINO-графа / загрузку весов faster-whisper.
@@ -1004,10 +1021,10 @@ def main_loop(cfg: dict, cfg_path: Path):
             logging.exception("Could not start recording")
             if tray.icon:
                 tray.icon.notify("Микрофон недоступен. Проверь устройство в Слововоде.")
-            state.is_recording = False
             tray.set_state("idle")
             if cursor_ind:
                 cursor_ind.hide()
+            update_guard.finish(recording=True)
 
     def stop_and_transcribe():
         with state_lock:
@@ -1034,10 +1051,10 @@ def main_loop(cfg: dict, cfg_path: Path):
         if cfg.get("play_sound"):
             threading.Thread(target=play_stop_beep, daemon=True).start()
         if not wav_path:
-            state.is_transcribing = False
             tray.set_state("idle")
             if cursor_ind:
                 cursor_ind.hide()
+            update_guard.finish()
             return
         duration_ms = recorder.duration_sec * 1000
 
@@ -1045,10 +1062,10 @@ def main_loop(cfg: dict, cfg_path: Path):
             print(f"⏭  Skipped (too short: {duration_ms:.0f}ms)")
             try: os.unlink(wav_path)
             except: pass
-            state.is_transcribing = False
             tray.set_state("idle")
             if cursor_ind:
                 cursor_ind.hide()
+            update_guard.finish()
             return
 
         print(f"⏳ Transcribing {duration_ms:.0f}ms of audio...")
@@ -1108,18 +1125,20 @@ def main_loop(cfg: dict, cfg_path: Path):
                         # таргет должен успеть обработать WM_PASTE и
                         # прочитать диктованный текст до того, как мы
                         # вернём оригинал.
-                        restore_clipboard_deferred(saved_clipboard, delay_sec=1.0)
+                        update_guard.track(restore_clipboard_deferred(saved_clipboard, delay_sec=1.0))
                     state.last_dictation_at = now
             except Exception as e:
                 logging.exception("Transcription failed")
                 if tray.icon:
                     tray.icon.notify("Не удалось распознать диктовку. Проверь «Восстановление».")
             finally:
-                state.is_transcribing = False
-                tray.set_state("idle")
-                if cursor_ind:
-                    cursor_ind.hide()
-                stack.close()
+                try:
+                    tray.set_state("idle")
+                    if cursor_ind:
+                        cursor_ind.hide()
+                finally:
+                    stack.close()
+                    update_guard.finish()
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1157,6 +1176,7 @@ def main_loop(cfg: dict, cfg_path: Path):
 
         with _mouse.Listener(on_click=on_click) as listener:
             try:
+                update_guard.listen(tray, warmup_done)
                 listener.join()
             except KeyboardInterrupt:
                 pass
@@ -1182,6 +1202,7 @@ def main_loop(cfg: dict, cfg_path: Path):
 
         with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
             try:
+                update_guard.listen(tray, warmup_done)
                 listener.join()
             except KeyboardInterrupt:
                 pass
@@ -1189,6 +1210,7 @@ def main_loop(cfg: dict, cfg_path: Path):
         # Toggle: нажал → старт, нажал ещё раз → стоп
         with keyboard.GlobalHotKeys({hotkey_str: toggle}) as listener:
             try:
+                update_guard.listen(tray, warmup_done)
                 listener.join()
             except KeyboardInterrupt:
                 pass

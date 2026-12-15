@@ -32,7 +32,9 @@ TEXT_AREA = {
 def rounded_element(root, style, name, fill, *, outline=None, states=(), radius=12, backing=BG):
     def make(color, boundary):
         scale = 3
-        edge = radius * 2 + 5
+        # ttk tiles the centre instead of stretching it. Tiny tiles mean tens
+        # of thousands of Windows drawing calls for a single history panel.
+        edge = radius * 2 + (130 if name == "Card.panel" else 17)
         canvas = Image.new("RGBA", (edge * scale, edge * scale), backing)
         ImageDraw.Draw(canvas).rounded_rectangle(
             (0, 0, canvas.width - 1, canvas.height - 1), radius=radius * scale,
@@ -130,6 +132,7 @@ class Workspace:
     def __init__(self, root):
         self.buttons = {}
         self.pages = {}
+        self.builders = {}
         self.current = None
         self.rail = ttk.Frame(root, padding=(14, 23, 14, 14), style="Rail.TFrame")
         self.rail.pack(side="left", fill="y")
@@ -150,9 +153,11 @@ class Workspace:
         ttk.Label(header, text=APP_NAME, style="Rail.TLabel",
                   font=("Segoe UI Variable Display", 17, "bold")).pack(side="left")
 
-    def add(self, key, title, symbol):
+    def add(self, key, title, symbol, build=None):
         page = ttk.Frame(self.body)
         self.pages[key] = page
+        if build is not None:
+            self.builders[key] = build
         nav = ttk.Button(self.rail, text=f"{symbol}   {title}", style="Rail.TButton",
                          command=lambda: self.show(key))
         nav.pack(fill="x", pady=2)
@@ -160,6 +165,11 @@ class Workspace:
         return page
 
     def show(self, key):
+        if self.current == key:
+            return
+        if key in self.builders:
+            self.builders[key](self.pages[key])
+            del self.builders[key]
         if self.current is not None:
             self.pages[self.current].grid_remove()
             self.buttons[self.current].configure(style="Rail.TButton")
